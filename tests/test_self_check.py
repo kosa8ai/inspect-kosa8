@@ -33,15 +33,46 @@ if sys.platform == "darwin":
     _LOCAL_XFAIL["test_exec_large_command"] = "macOS ARG_MAX is 1 MiB"
 
 
-@pytest.fixture(params=[True, False], ids=["files-api", "exec-files"])
+FAKE_DOCKER = Path(__file__).parent / "fakedocker"
+
+
+@pytest.fixture(params=[True, False, "compose"], ids=["files-api", "exec-files", "compose"])
 async def sandbox_env(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> AsyncIterator[Kosa8SandboxEnvironment]:
     reason = _LOCAL_XFAIL.get(request.node.originalname)
+    if request.param == "compose" and sys.platform == "darwin" and request.node.originalname == "test_exec_timeout":
+        # The timeout inside the container is GNU/busybox `timeout`, which macOS lacks.
+        reason = "macOS has no timeout binary"
     if reason:
         request.node.add_marker(pytest.mark.xfail(reason=reason, strict=True))
     ws = tmp_path / "ws"
     ws.mkdir()
+    if request.param == "compose":
+        # A Dockerfile config: the fake docker CLI runs "container" commands here.
+        monkeypatch.setenv("PATH", f"{FAKE_DOCKER}:{__import__('os').environ['PATH']}")
+        monkeypatch.setenv("FAKE_DOCKER_WORKDIR", str(ws))
+        monkeypatch.setenv("FAKE_COMPOSE_SERVICES", "default")
+        monkeypatch.setattr(mod, "PROJECT_ROOT", f"{ws}/.kosa8-project")
+        mod._task_builds.clear()
+        (tmp_path / "task").mkdir()
+        (tmp_path / "task" / "Dockerfile").write_text("FROM python:3.12-slim\n")
+        fake = FakeCloud(files_root=str(ws), host_timeout_s=30)
+        monkeypatch.setattr(
+            mod,
+            "_make_client",
+            lambda cfg: AsyncKosa8Client(api_key=fake.api_key, http_client=fake.async_client(), files_root=str(ws)),
+        )
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        cfg = Kosa8SandboxEnvironmentConfig(compose=str(tmp_path / "task" / "Dockerfile"), workspace=str(ws))
+        await Kosa8SandboxEnvironment.task_init("self_check", cfg)
+        envs = await Kosa8SandboxEnvironment.sample_init("self_check", cfg, {})
+        try:
+            yield envs["default"].as_type(Kosa8SandboxEnvironment)
+        finally:
+            await Kosa8SandboxEnvironment.sample_cleanup("self_check", cfg, envs, interrupted=False)
+            await Kosa8SandboxEnvironment.task_cleanup("self_check", cfg, cleanup=True)
+        return
     fake = FakeCloud(files_api=request.param, files_root=str(ws), host_timeout_s=30)
     monkeypatch.setattr(
         mod,

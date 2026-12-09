@@ -33,6 +33,8 @@ Runner = Callable[[list[str], dict[str, str], float], "tuple[int, bytes, bytes]"
 def local_runner(argv: list[str], env: dict[str, str], timeout: float) -> tuple[int, bytes, bytes]:
     """Run argv as a local subprocess (the default)."""
     base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/")}
+    # Settings for the fake docker CLI (tests/fakedocker) reach it too.
+    base.update({k: v for k, v in os.environ.items() if k.startswith("FAKE_")})
     # Like the host at a timeout_s, end the command and everything it started.
     with subprocess.Popen(
         argv, env={**base, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
@@ -67,6 +69,7 @@ class FakeCloud:
     stream: bool = False
     api_key: str = "k8c_live_test"
     sandboxes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     requests: list[tuple[str, str, Any]] = field(default_factory=list)
     exec_count: int = 0
     fail_exec_with: tuple[int, dict[str, Any]] | None = None
@@ -115,6 +118,8 @@ class FakeCloud:
         body = json.loads(raw) if raw else None
         with self._lock:
             self.requests.append((method, path, body if body is not None else dict(request.url.params) or None))
+        if parts[:2] == ["v1", "snapshots"]:
+            return self._snapshots(parts, method)
         if parts[:2] == ["v1", "templates"] and method == "GET":
             return _json(200, {"templates": [{"key": "python", "cpus": 1, "mem_mb": 256}], "default_template": "base"})
         if parts[:2] != ["v1", "sandboxes"]:
@@ -148,7 +153,35 @@ class FakeCloud:
             return self._exec(box, body or {})
         if action == "files":
             return self._files(parts, method, request, body)
+        if action == "egress" and method == "PUT":
+            box["egress"] = body
+            return _json(200, {"egress": {**(body or {}), "source": "sandbox"}, "applied": True})
+        if action == "snapshots" and method == "POST":
+            with self._lock:
+                self._n += 1
+                snap_id = f"snap_test{self._n}"
+            snap = {
+                "id": snap_id,
+                "name": (body or {}).get("name"),
+                "state": "ready",
+                "source_sandbox_id": sid,
+                "region": box.get("region"),
+            }
+            self.snapshots[snap_id] = {**snap, "_from": dict(box)}
+            return _json(201, {"snapshot": snap})
         return _err(404, "not_found", "no such route")
+
+    def _snapshots(self, parts: list[str], method: str) -> httpx.Response:
+        if len(parts) == 2 and method == "GET":
+            live = [{k: v for k, v in x.items() if not k.startswith("_")} for x in self.snapshots.values() if x["state"] != "deleted"]
+            return _json(200, {"snapshots": live})
+        snap = self.snapshots.get(parts[2]) if len(parts) > 2 else None
+        if snap is None or snap["state"] == "deleted":
+            return _err(404, "not_found", "no such snapshot")
+        if method == "DELETE":
+            snap["state"] = "deleted"
+            return _json(200, {"ok": True, "id": snap["id"]})
+        return _json(200, {"snapshot": {k: v for k, v in snap.items() if not k.startswith("_")}})
 
     def _files(self, parts: list[str], method: str, request: httpx.Request, body: Any) -> httpx.Response:
         box = self.sandboxes.get(parts[2])
@@ -214,6 +247,9 @@ class FakeCloud:
         with self._lock:
             self._n += 1
             sid = f"sbx_test{self._n}"
+        snap = body.get("snapshot")
+        if snap is not None and (snap not in self.snapshots or self.snapshots[snap]["state"] == "deleted"):
+            return _err(404, "not_found", "no such snapshot")
         box = {
             "id": sid,
             "state": "creating" if self.boot_polls else "running",
@@ -222,6 +258,9 @@ class FakeCloud:
             "sleep_after_s": body.get("sleep_after_s"),
             "ttl_s": body.get("ttl_s"),
         }
+        for k in ("size", "image", "persistent", "docker", "egress", "snapshot", "name", "disk_gb"):
+            if k in body:
+                box[k] = body[k]
         self.sandboxes[sid] = box
         return _json(201, {"sandbox": box})
 

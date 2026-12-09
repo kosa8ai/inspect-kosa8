@@ -8,6 +8,8 @@ and needs nothing but ``httpx``. What it relies on:
 
 * ``POST /v1/sandboxes`` to create (polling ``GET /v1/sandboxes/{id}`` while a
   sized create answers ``creating``), ``GET`` / ``DELETE /v1/sandboxes/{id}``,
+  ``PUT /v1/sandboxes/{id}/egress``, ``POST /v1/sandboxes/{id}/snapshots`` and
+  ``GET`` / ``DELETE /v1/snapshots[/{id}]``,
   ``POST /v1/sandboxes/{id}/sleep`` and ``/wake``, ``GET /v1/templates``.
 * ``POST /v1/sandboxes/{id}/exec`` with ``{"cmd": [...], "env": [...],
   "timeout_s": n, "stream": bool}``.
@@ -128,6 +130,14 @@ CREATE_POLL_S = 1.0
 MIN_TTL_S = 60
 MAX_TTL_S = 90 * 86400
 MAX_FORK = 100
+
+# Create fields beyond template, region and lifetime that create_sandbox
+# passes through: size ("2x4"), image (an OCI reference the sandbox's
+# container runs), persistent (one long-lived container for every command),
+# docker (the sandbox may run its own dockerd; implies persistent), egress
+# ({internet, allow, deny, presets}), snapshot (start from snap_...), name,
+# disk_gb and env (NAME=value strings every command gets).
+CREATE_FIELDS = frozenset({"size", "image", "persistent", "docker", "egress", "snapshot", "name", "disk_gb", "env"})
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DROPPED_RE = re.compile(r"\n\[k8agent: \d+ bytes of output dropped\]\n")
@@ -475,9 +485,15 @@ def _create_body(
     sleep_after_s: int | None,
     ttl_s: int | None,
     delete_after: int | str | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     _check_lifetime(ttl_s, delete_after)
     body: dict[str, Any] = {}
+    for k, v in (extra or {}).items():
+        if k not in CREATE_FIELDS:
+            raise ValueError(f"unknown sandbox create field {k!r}")
+        if v is not None:
+            body[k] = v
     if template is not None:
         body["template"] = template
     if region is not None:
@@ -644,21 +660,31 @@ class Kosa8Client:
         sleep_after_s: int | None = None,
         ttl_s: int | None = None,
         delete_after: int | str | None = None,
+        wait_s: float | None = None,
+        **fields: Any,
     ) -> dict[str, Any]:
         """Start a sandbox and return its record once it is running.
 
         ``ttl_s`` (60 s to 90 days) or ``delete_after`` (Unix ms or ISO 8601)
-        deletes it automatically. A create that boots cold answers
-        ``creating``; it is polled until it runs, and deleted if it does not."""
+        deletes it automatically. Other create fields (``size``, ``image``,
+        ``persistent``, ``docker``, ``egress``, ``snapshot``, ``name``,
+        ``disk_gb``, ``env``; see ``CREATE_FIELDS``) are passed as given. A
+        create that boots cold answers ``creating``; it is polled for up to
+        ``wait_s`` seconds (default ``CREATE_WAIT_S``) until it runs, and
+        deleted if it does not."""
         r = self._request(
-            "POST", "/v1/sandboxes", _create_body(template, region, sleep_after_s, ttl_s, delete_after), timeout=max(self.timeout, 90.0)
+            "POST",
+            "/v1/sandboxes",
+            _create_body(template, region, sleep_after_s, ttl_s, delete_after, fields),
+            timeout=max(self.timeout, 90.0),
         )
         box = r["sandbox"]
-        deadline = time.monotonic() + CREATE_WAIT_S
+        wait = CREATE_WAIT_S if wait_s is None else wait_s
+        deadline = time.monotonic() + wait
         try:
             while box.get("state") == "creating":
                 if time.monotonic() >= deadline:
-                    raise Kosa8TimeoutError(f"kosa8 sandbox {box['id']} was still starting after {CREATE_WAIT_S:.0f} s")
+                    raise Kosa8TimeoutError(f"kosa8 sandbox {box['id']} was still starting after {wait:.0f} s")
                 time.sleep(CREATE_POLL_S)
                 box = self.get_sandbox(box["id"])
             if box.get("state") != "running":
@@ -686,6 +712,25 @@ class Kosa8Client:
 
     def wake_sandbox(self, sandbox_id: str) -> dict[str, Any]:
         return (self._request("POST", _sandbox_path(sandbox_id, "/wake")))["sandbox"]
+
+    def set_egress(self, sandbox_id: str, policy: Mapping[str, Any]) -> dict[str, Any]:
+        """Replace the sandbox's network policy ({internet, allow, deny, presets}); applies at once."""
+        return self._request("PUT", _sandbox_path(sandbox_id, "/egress"), dict(policy))
+
+    def create_snapshot(self, sandbox_id: str, name: str | None = None) -> dict[str, Any]:
+        """Save the sandbox (memory, processes and disk) as an org snapshot; new sandboxes start from it."""
+        body = {"name": name} if name is not None else {}
+        return (self._request("POST", _sandbox_path(sandbox_id, "/snapshots"), body, timeout=max(self.timeout, 180.0)))["snapshot"]
+
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        return (self._request("GET", "/v1/snapshots") or {}).get("snapshots", [])
+
+    def delete_snapshot(self, snapshot_id: str, *, missing_ok: bool = True) -> None:
+        try:
+            self._request("DELETE", f"/v1/snapshots/{quote(snapshot_id, safe='')}")
+        except Kosa8Error as e:
+            if not (missing_ok and e.status in (404, 410)):
+                raise
 
     def list_templates(self) -> list[dict[str, Any]]:
         return (self._request("GET", "/v1/templates"))["templates"]
@@ -932,21 +977,31 @@ class AsyncKosa8Client:
         sleep_after_s: int | None = None,
         ttl_s: int | None = None,
         delete_after: int | str | None = None,
+        wait_s: float | None = None,
+        **fields: Any,
     ) -> dict[str, Any]:
         """Start a sandbox and return its record once it is running.
 
         ``ttl_s`` (60 s to 90 days) or ``delete_after`` (Unix ms or ISO 8601)
-        deletes it automatically. A create that boots cold answers
-        ``creating``; it is polled until it runs, and deleted if it does not."""
+        deletes it automatically. Other create fields (``size``, ``image``,
+        ``persistent``, ``docker``, ``egress``, ``snapshot``, ``name``,
+        ``disk_gb``, ``env``; see ``CREATE_FIELDS``) are passed as given. A
+        create that boots cold answers ``creating``; it is polled for up to
+        ``wait_s`` seconds (default ``CREATE_WAIT_S``) until it runs, and
+        deleted if it does not."""
         r = await self._request(
-            "POST", "/v1/sandboxes", _create_body(template, region, sleep_after_s, ttl_s, delete_after), timeout=max(self.timeout, 90.0)
+            "POST",
+            "/v1/sandboxes",
+            _create_body(template, region, sleep_after_s, ttl_s, delete_after, fields),
+            timeout=max(self.timeout, 90.0),
         )
         box = r["sandbox"]
-        deadline = time.monotonic() + CREATE_WAIT_S
+        wait = CREATE_WAIT_S if wait_s is None else wait_s
+        deadline = time.monotonic() + wait
         try:
             while box.get("state") == "creating":
                 if time.monotonic() >= deadline:
-                    raise Kosa8TimeoutError(f"kosa8 sandbox {box['id']} was still starting after {CREATE_WAIT_S:.0f} s")
+                    raise Kosa8TimeoutError(f"kosa8 sandbox {box['id']} was still starting after {wait:.0f} s")
                 await asyncio.sleep(CREATE_POLL_S)
                 box = await self.get_sandbox(box["id"])
             if box.get("state") != "running":
@@ -974,6 +1029,25 @@ class AsyncKosa8Client:
 
     async def wake_sandbox(self, sandbox_id: str) -> dict[str, Any]:
         return (await self._request("POST", _sandbox_path(sandbox_id, "/wake")))["sandbox"]
+
+    async def set_egress(self, sandbox_id: str, policy: Mapping[str, Any]) -> dict[str, Any]:
+        """Replace the sandbox's network policy ({internet, allow, deny, presets}); applies at once."""
+        return await self._request("PUT", _sandbox_path(sandbox_id, "/egress"), dict(policy))
+
+    async def create_snapshot(self, sandbox_id: str, name: str | None = None) -> dict[str, Any]:
+        """Save the sandbox (memory, processes and disk) as an org snapshot; new sandboxes start from it."""
+        body = {"name": name} if name is not None else {}
+        return (await self._request("POST", _sandbox_path(sandbox_id, "/snapshots"), body, timeout=max(self.timeout, 180.0)))["snapshot"]
+
+    async def list_snapshots(self) -> list[dict[str, Any]]:
+        return (await self._request("GET", "/v1/snapshots") or {}).get("snapshots", [])
+
+    async def delete_snapshot(self, snapshot_id: str, *, missing_ok: bool = True) -> None:
+        try:
+            await self._request("DELETE", f"/v1/snapshots/{quote(snapshot_id, safe='')}")
+        except Kosa8Error as e:
+            if not (missing_ok and e.status in (404, 410)):
+                raise
 
     async def list_templates(self) -> list[dict[str, Any]]:
         return (await self._request("GET", "/v1/templates"))["templates"]

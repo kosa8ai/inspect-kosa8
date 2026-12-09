@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Docker-compatible: `Dockerfile`, `compose.yaml` and `ComposeConfig` sandbox configs run with Docker inside the kosa8 sandbox, so evals written for Inspect's `docker` sandbox (such as `inspect_evals/gdm_in_house_ctf`) run with `--sandbox kosa8`. Every compose service is a sandbox environment, with the default service chosen as Inspect does.
+- Each task builds its project once and snapshots it; samples start from the snapshot with their containers running (about 2 to 4 s). A shared docker base snapshot per org makes the build sandbox start in seconds.
+- `exec`, `read_file` and `write_file` take any `user` in compose mode; with templates and images the user is switched when the default user is root.
+- New config fields: `image` (boot from one image), `compose`, `size`, `disk_gb`, `internet`, `prebuild`, `reuse_docker_base`, `docker_host_image`, `build_timeout_s`.
+- Client: `create_sandbox` takes `size`, `image`, `persistent`, `docker`, `egress`, `snapshot`, `disk_gb` and a wait; new `set_egress`, `create_snapshot`, `list_snapshots`, `delete_snapshot`.
+
 ## 0.2.0
 
 First release on PyPI.

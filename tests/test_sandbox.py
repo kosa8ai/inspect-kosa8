@@ -184,8 +184,10 @@ def test_config_from_file(tmp_path: Path) -> None:
     f.write_text("template: node\nregion: eu-hel1\nttl_s: 600\n")
     cfg = mod._load_config(str(f))
     assert (cfg.template, cfg.region, cfg.ttl_s) == ("node", "eu-hel1", 600)
-    with pytest.raises(ValueError, match="does not build"):
+    with pytest.raises(ValueError, match="not found"):
         mod._load_config(str(tmp_path / "Dockerfile"))
+    (tmp_path / "Dockerfile").write_text("FROM alpine\n")
+    assert mod._load_config(str(tmp_path / "Dockerfile")).compose == str(tmp_path / "Dockerfile")
     assert Kosa8SandboxEnvironment.config_deserialize(cfg.model_dump()) == cfg
 
 
@@ -338,8 +340,12 @@ async def test_root_user_when_default_user_is_root(
     r = await env.exec(["echo", "as-root"], user="root")
     assert r.stdout == "as-root\n"
     await env.write_file("r.txt", "x", user="root")
+    # Another user: exec switches to it (runuser, or su), files stay root-only.
+    await env.exec(["true"], user="nobody")
+    sent = [dict(e.split("=", 1) for e in b.get("env", [])) for (_, p, b) in fake.requests if p.endswith("/exec")]
+    assert any("runuser -u nobody" in e.get("K8_CMD", "") for e in sent)
     with pytest.raises(mod.SandboxUserUnsupportedError):
-        await env.exec(["true"], user="nobody")
+        await env.read_file("r.txt", user="nobody")
 
 
 async def test_gone_sandbox_is_unavailable(cloud: FakeCloud, config: Kosa8SandboxEnvironmentConfig) -> None:

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""A stand-in for the docker CLI, for tests (vendored in harbor-kosa8 and inspect-kosa8).
+
+The fake cloud runs sandbox commands on this machine, so "containers" are this
+machine too: ``docker exec`` and ``docker compose exec`` run the command here
+(in its -w directory, with its -e variables), and ``docker compose cp`` copies
+local paths. ``build``, ``up``, ``pull``, ``down`` and ``stop`` only print.
+Every call is appended, as a JSON list, to $FAKE_DOCKER_LOG.
+
+Set FAKE_COMPOSE_SERVICES=a,b (running services for ``compose ps``),
+FAKE_COMPOSE_<SUB>_EXIT=n (exit code of a compose subcommand) and
+FAKE_DOCKER_WORKDIR (what ``docker inspect`` prints as WorkingDir).
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+argv = sys.argv[1:]
+log = os.environ.get("FAKE_DOCKER_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write(json.dumps(argv) + "\n")
+
+
+def run_local(cmd, cwd, env, user=None):
+    # Like docker: an unknown user, a missing or non-executable command, and
+    # death by a signal (128 + n) are exit codes, not tracebacks.
+    if user is not None and subprocess.run(["id", "-u", user], capture_output=True).returncode != 0:
+        print(f"unable to find user {user}: no matching entries in passwd file", file=sys.stderr)
+        sys.exit(126)
+    e = dict(os.environ)
+    e.update(env)
+    try:
+        p = subprocess.run(cmd, cwd=cwd or None, env=e)
+    except FileNotFoundError as ex:
+        print(f"OCI runtime exec failed: exec failed: {ex}: executable file not found in $PATH", file=sys.stderr)
+        sys.exit(127)
+    except PermissionError as ex:
+        print(f"OCI runtime exec failed: exec failed: {ex}: permission denied", file=sys.stderr)
+        sys.exit(126)
+    sys.exit(p.returncode if p.returncode >= 0 else 128 - p.returncode)
+
+
+def exec_flags(args, i):
+    cwd, env, user = None, {}, None
+    while i < len(args) and args[i].startswith("-"):
+        f = args[i]
+        if f in ("-i", "-t", "-T", "-it", "--interactive"):
+            i += 1
+        elif f in ("-u", "--user"):
+            user = args[i + 1]
+            i += 2
+        elif f in ("-w", "--workdir"):
+            cwd = args[i + 1]
+            i += 2
+        elif f in ("-e", "--env"):
+            k, _, v = args[i + 1].partition("=")
+            env[k] = v
+            i += 2
+        else:
+            sys.exit(f"fake docker: unknown exec flag {f}")
+    return cwd, env, user, i
+
+
+def strip_service(p):
+    head, sep, tail = p.partition(":")
+    return tail if sep and "/" not in head else p
+
+
+def cp(src, dst):
+    src, dst = strip_service(src), strip_service(dst)
+    if src.endswith("/."):
+        os.makedirs(dst, exist_ok=True)
+        shutil.copytree(src[:-2], dst, dirs_exist_ok=True)
+    elif os.path.isdir(src):
+        shutil.copytree(src, os.path.join(dst, os.path.basename(src)) if os.path.isdir(dst) else dst, dirs_exist_ok=True)
+    else:
+        if not os.path.exists(src):
+            print(f"Error: Could not find the file {src} in container", file=sys.stderr)
+            sys.exit(1)
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        shutil.copy(src, dst)
+
+
+if not argv:
+    sys.exit(1)
+if argv[0] == "info":
+    sys.exit(0)
+if argv[0] == "inspect":
+    print(os.environ.get("FAKE_DOCKER_WORKDIR", "/"))
+    sys.exit(0)
+if argv[0] == "exec":
+    cwd, env, user, i = exec_flags(argv, 1)
+    run_local(argv[i + 1 :], cwd, env, user)
+if argv[0] == "compose":
+    i = 1
+    while argv[i].startswith("-"):
+        i += 2 if argv[i] in ("-p", "-f", "--project-directory", "--project-name", "--file", "--env-file", "--ansi") else 1
+    sub, rest = argv[i], argv[i + 1 :]
+    code = int(os.environ.get(f"FAKE_COMPOSE_{sub.upper()}_EXIT", "0"))
+    if sub in ("build", "up", "pull", "down", "stop", "create", "config"):
+        print(f"fake compose {sub}")
+        sys.exit(code)
+    if sub == "ps":
+        for s in [x for x in os.environ.get("FAKE_COMPOSE_SERVICES", "main").split(",") if x]:
+            print(json.dumps({"Service": s, "ID": f"cid_{s}", "Name": f"proj-{s}-1", "State": "running"}))
+        sys.exit(code)
+    if sub == "exec":
+        cwd, env, user, j = exec_flags(rest, 0)
+        run_local(rest[j + 1 :], cwd, env, user)
+    if sub == "cp":
+        cp(rest[-2], rest[-1])
+        sys.exit(0)
+sys.exit(f"fake docker: unsupported {argv}")
