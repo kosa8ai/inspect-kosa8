@@ -4,7 +4,7 @@
 
 A [kosa8 Cloud](https://kosa8.com) sandbox environment for [Inspect AI](https://inspect.aisi.org.uk/). It registers the `kosa8` sandbox type through Inspect's `inspect_ai` entry point, so once the package is installed, `sandbox="kosa8"` works with no extra import.
 
-Each sample gets its own kosa8 Cloud sandbox, a microVM created from a template when the sample starts and deleted when it ends.
+Each sample gets its own kosa8 Cloud sandbox, a microVM created when the sample starts and deleted when it ends. It runs a kosa8 template, a container image, or the eval's own Dockerfile or `compose.yaml` with Docker inside the sandbox, so evals written for Inspect's `docker` sandbox run unchanged with `--sandbox kosa8`.
 
 ## Install
 
@@ -82,6 +82,30 @@ Task(..., sandbox=("kosa8", "kosa8.yaml"))
 
 Concurrency: kosa8 Cloud limits how many sandboxes an org runs at once. The provider's default `max_sandboxes` is 10 (or `KOSA8_MAX_SANDBOXES`); set `--max-sandboxes` to match your org's limit. Creates that find the org at its limit, or no host with room, are retried with backoff up to five times.
 
+### Dockerfiles and compose files
+
+Give the sandbox a `Dockerfile` or a compose file, as with Inspect's `docker` sandbox:
+
+```python
+Task(..., sandbox=("kosa8", "compose.yaml"))  # or "Dockerfile", or a ComposeConfig
+```
+
+```bash
+inspect eval inspect_evals/gdm_in_house_ctf --sandbox kosa8   # their compose files, unchanged
+```
+
+The provider is Docker-compatible (`is_docker_compatible()`), so Inspect hands it the eval's own `compose.yaml` or `Dockerfile` (a Dockerfile gets Inspect's usual one-service compose: `tail -f /dev/null`, `init: true`, no network). For each task:
+
+1. `task_init` starts a sandbox that runs Docker (from a shared "docker base" snapshot made once per org, so it takes seconds), uploads the compose project with its build contexts, runs `docker compose build` and `up --wait`, snapshots the sandbox (`inspect-<hash>`) and deletes it.
+2. Each sample starts from that snapshot with its containers already running (about 2 to 4 s).
+3. `task_cleanup` deletes the task snapshot.
+
+Every compose service is a sandbox environment (`sandbox("victim")`); the default is the service marked `x-default: true` or named `default`, else the first. `exec`, `read_file` and `write_file` go through `docker exec` in the service's container, so `user=` works for any user the image has, `cwd` is relative to the container's WORKDIR, and the whole container filesystem persists between commands. Compose networks, healthchecks, `depends_on`, `network_mode: none` and `internal` networks work as with Docker. Sample metadata is passed as `SAMPLE_METADATA_*` variables for compose interpolation; samples whose metadata the compose file uses are built per sample instead of from the task snapshot.
+
+Compose-mode fields: `size` (default `2x4`), `disk_gb`, `internet` (default `True`: the sandbox may reach the internet to pull and build; `False` closes it once the project is up), `prebuild` (snapshot per task, default `True`), `reuse_docker_base`, `docker_host_image`, `build_timeout_s` (default 1800). Delete the docker base snapshot (`kosa8-docker-base-v1-...`, about 4.3 GB of snapshot storage) with `kosa8 cloud snapshots rm` when you no longer need it.
+
+To boot straight from one image instead, with no Docker: `Kosa8SandboxEnvironmentConfig(image="python:3.12-slim")`. The sandbox runs that image as its own container, with its WORKDIR and ENV.
+
 ### Cleanup
 
 Sandboxes are deleted at the end of each sample, and at the end of the task for samples that were interrupted. With `--no-sandbox-cleanup` the sandbox ids are printed instead. Every sandbox this package creates is recorded in `~/.cache/inspect-kosa8/sandboxes/` until it is deleted, so
@@ -98,12 +122,12 @@ deletes what is left. `ttl_s` is a backstop for anything else.
 | `SandboxEnvironment` method | Support |
 |---|---|
 | `exec(cmd, input, cwd, env, timeout)` | Yes. `cmd[0]` is resolved through the image's `PATH`, `env` is passed through the exec API, `input` becomes stdin, `timeout` is enforced inside the sandbox with `/usr/bin/timeout -s KILL` and by the API's own `timeout_s`, and raises `TimeoutError`. A command that is not executable raises `PermissionError`. Output over Inspect's limit raises `OutputLimitExceededError`. A sandbox that is gone or stopped raises `SandboxUnavailableError`. |
-| `exec(user=...)` | `root` (or `0`) when the image's default user is root, which it is for the kosa8 templates. Commands always run as the image's default user, so any other `user` raises `SandboxUserUnsupportedError`. |
+| `exec(user=...)` | Compose and Dockerfile configs: any user. Templates and images: commands switch user with `runuser`, `su` or `setpriv` when the default user is root; otherwise only the default user. |
 | `exec(timeout_retry=...)` | Accepted; commands are not retried. |
 | `write_file`, `read_file` | Yes, text and binary, creating parent directories. Raise `FileNotFoundError`, `IsADirectoryError`, `PermissionError`, `UnicodeDecodeError` and `OutputLimitExceededError` as Inspect specifies. Text keeps newlines as written. |
-| `read_file(user=...)`, `write_file(user=...)` | As for `exec`: `root` when the default user is root, otherwise `SandboxUserUnsupportedError`. |
+| `read_file(user=...)`, `write_file(user=...)` | Compose and Dockerfile configs: any user, and written files belong to it. Templates and images: `root` when the default user is root, otherwise `SandboxUserUnsupportedError`. |
 | `connection()` | No. |
-| Dockerfile / `compose.yaml` configs | No. kosa8 Cloud runs its templates and does not build images, so the provider is not Docker-compatible. |
+| Dockerfile / `compose.yaml` / `ComposeConfig` configs | Yes, with Docker inside the sandbox (see above). |
 
 ## How it works, and the limits that follow
 
@@ -116,7 +140,7 @@ The package talks to the kosa8 Cloud REST API with `httpx`: create, exec (buffer
 - **Large commands and stdin.** Each exec argument is at most 8 KiB, so the command and its stdin travel in environment variables, and anything over the 64 KiB request is written to `/workspace/.kosa8-run/` first and read from there.
 - **Output.** A buffered exec keeps the first and last 1 MiB of each stream; a streamed one keeps all of it.
 
-Not covered by this package: kosa8's snapshot, checkpoint, rewind and fork endpoints, and `connection()`.
+Not covered by this package: `connection()`, and compose features that reach outside the project (bind mounts of host paths outside the compose directory, `external` networks). Images without `sh` (distroless) cannot be exec'd into.
 
 ## Tests
 
