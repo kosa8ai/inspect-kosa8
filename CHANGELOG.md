@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 - 2026-12-09
+
+- README: Zero Trust tagline and current pricing (Starter free, no card). No code changes.
+
 ## 0.2.0
 
 First release on PyPI.
